@@ -350,8 +350,14 @@ class _Subswarm:
         lower: np.ndarray,
         upper: np.ndarray,
         objective_idx: int,
+        pull: float = 0.0,
+        n_quantum: int = 0,
+        quantum_radius: float = 0.0,
     ):
         self.objective_idx = objective_idx
+        self.pull = pull
+        self.n_quantum = n_quantum
+        self.quantum_radius = quantum_radius
         self.particles = [_Particle(lower, upper) for _ in range(n_particles)]
         self.evaluations: List[Evaluation] = []
 
@@ -360,9 +366,17 @@ class _Subswarm:
 
     def _scalar_eval(self, evaluation: Evaluation) -> Evaluation:
         """This sub-swarm's objective value as an Evaluation; constraint
-        values are kept."""
+        values are kept.
+
+        The value is f_m + pull * (sum of the other objectives), where m is
+        the sub-swarm's objective; with pull = 0 it is f_m.
+        """
+        fitness = float(evaluation.fitness[self.objective_idx])
+        if self.pull:
+            others = sum(float(f) for f in evaluation.fitness) - fitness
+            fitness += self.pull * others
         return Evaluation(
-            fitness=float(evaluation.fitness[self.objective_idx]),
+            fitness=fitness,
             constraints_inequality=evaluation.constraints_inequality,
             constraints_equality=evaluation.constraints_equality,
         )
@@ -402,14 +416,43 @@ class _Subswarm:
         tournament_size: int,
         fixed_params: Optional[Tuple[float, float, float, float]],
     ) -> None:
-        """Updates velocity and position of every particle."""
-        for particle in self.particles:
+        """Updates velocity and position of every particle.
+
+        The first `n_quantum` particles are quantum particles: each is
+        placed at random in a cloud around an archive guide (the
+        neighbourhood best when the archive is empty) and its velocity is
+        set to zero. The offset is a random direction scaled per dimension
+        by U(0, 1) * quantum_radius * (upper - lower) / 2.
+        """
+        for i, particle in enumerate(self.particles):
+            if i < self.n_quantum:
+                self._place_quantum(particle, archive, tournament_size)
+                continue
             if fixed_params is None:
                 particle.sample_stable_params()
             else:
                 particle.set_fixed_params(*fixed_params)
             a_hat = archive.tournament_select(tournament_size)
             particle.update(self.y_hat, a_hat)
+
+    def _place_quantum(
+        self, particle: _Particle, archive: _Archive, tournament_size: int
+    ) -> None:
+        """Places a quantum particle in the cloud around an archive guide."""
+        centre = archive.tournament_select(tournament_size)
+        if centre is None:
+            centre = self.y_hat
+        direction = np.random.normal(size=particle.nx)
+        norm = np.linalg.norm(direction)
+        if norm > 0.0:
+            direction /= norm
+        half_range = (particle.upper - particle.lower) / 2.0
+        distance = np.random.uniform(0.0, 1.0) * self.quantum_radius
+        particle.x = np.clip(
+            centre + direction * distance * half_range,
+            particle.lower, particle.upper,
+        )
+        particle.v = np.zeros(particle.nx)
 
 
 class MGPSO(Solver[List[float], List[float]]):
@@ -457,6 +500,9 @@ class MGPSO(Solver[List[float], List[float]]):
         c2: Optional[float] = None,
         c3: Optional[float] = None,
         constraint_handler: Optional[ConstraintHandler] = None,
+        pull: float = 0.0,
+        quantum_share: float = 0.0,
+        quantum_radius: float = 0.2,
         **kwargs,
     ):
         """Initializes the MGPSO solver.
@@ -490,12 +536,37 @@ class MGPSO(Solver[List[float], List[float]]):
             constraint_handler: Optional comparator used for personal and
                 neighbourhood best updates. Defaults to fitness-only
                 comparison.
+            pull: Weight of the other objectives in each sub-swarm's
+                objective: sub-swarm m compares f_m + pull * (sum of the
+                other objectives). The archive uses the objectives
+                unchanged. Defaults to 0.
+            quantum_share: Share of each sub-swarm made of quantum
+                particles, placed every iteration in a cloud around an
+                archive guide instead of moving by the velocity update.
+                Defaults to 0.
+            quantum_radius: Cloud radius as a fraction of half the range of
+                each dimension. Defaults to 0.2.
             **kwargs: Additional keyword arguments (unused).
         """
         super().__init__(problem, name, constraint_handler=constraint_handler)
 
         self.swarm_size = swarm_size
         self.tournament_size = tournament_size
+
+        if pull < 0.0:
+            raise ValueError(f"pull must be >= 0, got {pull}.")
+        if not 0.0 <= quantum_share <= 1.0:
+            raise ValueError(
+                f"quantum_share must be in [0, 1], got {quantum_share}."
+            )
+        if quantum_radius < 0.0:
+            raise ValueError(
+                f"quantum_radius must be >= 0, got {quantum_radius}."
+            )
+        self.pull = float(pull)
+        self.quantum_share = float(quantum_share)
+        self.quantum_radius = float(quantum_radius)
+        n_quantum = int(round(self.quantum_share * swarm_size))
 
         if refresh_mode not in ("clean", "clear"):
             raise ValueError(
@@ -539,7 +610,11 @@ class MGPSO(Solver[List[float], List[float]]):
             feasible_only=feasible_archive_only,
         )
         self._swarms = [
-            _Subswarm(self.swarm_size, lower, upper, objective_idx=m)
+            _Subswarm(
+                self.swarm_size, lower, upper, objective_idx=m,
+                pull=self.pull, n_quantum=n_quantum,
+                quantum_radius=self.quantum_radius,
+            )
             for m in range(self.n_objectives)
         ]
 

@@ -419,9 +419,16 @@ class _DualMultiplierProblem(Problem):
         self._g = np.zeros((0, num_inequality))
         self._h = np.zeros((0, num_equality))
 
-    def set_reference(self, evaluations: List[Evaluation]) -> None:
-        """Sets the reference set R_m from evaluations on the original problem."""
+    def set_reference(
+        self, evaluations: List[Evaluation], offsets: Optional[List[float]] = None
+    ) -> None:
+        """Sets the reference set R_m from evaluations on the original problem.
+
+        `offsets`, one per evaluation, are added to f_m.
+        """
         self._f = np.array([e.fitness[self.objective_idx] for e in evaluations])
+        if offsets is not None:
+            self._f = self._f + np.asarray(offsets, dtype=float)
         self._g = np.array(
             [e.constraints_inequality or [] for e in evaluations], dtype=float
         ).reshape(len(evaluations), self.num_inequality)
@@ -527,6 +534,12 @@ class CoevolutionaryLagrangianSolver(Solver):
                 swarm moved to random positions every iteration. Defaults to 0.
             multiplier_steps: Steps of each per-objective multiplier swarm per
                 iteration. Defaults to 1.
+            dual_objective: The objective the sampled dual of objective m is
+                built on. "raw" (default): f_m. "pull": the objective
+                sub-swarm m compares, f_m + pull * sum over j != m of
+                (f_j + penalty_j), with the objective solver's `pull` and
+                the current multipliers of the other objectives. Sampled
+                dual scoring only.
         """
 
         super().__init__(problem, name=name, constraint_handler=constraint_handler)
@@ -591,6 +604,12 @@ class CoevolutionaryLagrangianSolver(Solver):
                 f"got '{penalty_sign}'."
             )
         self.min_problem.penalty_sign = penalty_sign
+        self.dual_objective = str(kwargs.get("dual_objective", "raw"))
+        if self.dual_objective not in ("raw", "pull"):
+            raise ValueError(
+                f"dual_objective must be 'raw' or 'pull', "
+                f"got '{self.dual_objective}'."
+            )
         self.rescore = bool(kwargs.get("rescore", True))
         self._prev_inequality_multipliers = None
         self._prev_equality_multipliers = None
@@ -632,6 +651,27 @@ class CoevolutionaryLagrangianSolver(Solver):
         positions += [s for s, _ in self.objective_solver.get_result()]
         return [self.min_problem.original_evaluation(x) for x in positions]
 
+    def _pull_offsets(
+        self, objective_idx: int, evaluations: List[Evaluation]
+    ) -> List[float]:
+        """pull * sum over j != m of (f_j + penalty_j) for each evaluation,
+        with the multipliers currently applied to each objective."""
+        pull = getattr(self.objective_solver, "pull", 0.0)
+        multipliers = self.min_problem.objective_multipliers or [
+            (self.min_problem.fixed_multipliers_inequality,
+             self.min_problem.fixed_multipliers_equality)
+        ] * self._n_objectives
+        offsets = []
+        for e in evaluations:
+            gx = e.constraints_inequality or []
+            hx = e.constraints_equality or []
+            total = 0.0
+            for j, (mu, la) in enumerate(multipliers):
+                if j != objective_idx:
+                    total += e.fitness[j] + self.min_problem._penalty(gx, hx, mu, la)
+            offsets.append(pull * total)
+        return offsets
+
     def _add_immigrants(self, solver, dual) -> None:
         """Moves a random share of the multiplier swarm to random positions;
         personal bests are kept. Magnitudes are sampled log-uniformly from
@@ -665,7 +705,12 @@ class CoevolutionaryLagrangianSolver(Solver):
             if self.dual_scoring == "anchor":
                 dual.set_reference([anchor])
             else:
-                dual.set_reference(self._reference_evaluations(m))
+                reference = self._reference_evaluations(m)
+                offsets = (
+                    self._pull_offsets(m, reference)
+                    if self.dual_objective == "pull" else None
+                )
+                dual.set_reference(reference, offsets)
             # The dual landscape changed with the new reference set.
             solver.respond_to_change()
             if self.multiplier_immigrants > 0.0:

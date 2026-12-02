@@ -156,3 +156,56 @@ def test_objective_multipliers_per_objective():
     for (mu, la), solver in zip(pairs, s.multiplier_solvers):
         assert len(mu) == 2 and la == []
         assert all(m >= 0.0 for m in mu)
+
+
+class TestDualObjective:
+    def test_default_is_raw(self):
+        assert _solver(TNK()).dual_objective == "raw"
+
+    def test_invalid_value_raises(self):
+        with pytest.raises(ValueError):
+            _solver(TNK(), dual_objective="other")
+
+    def test_offsets_on_hand_built_case(self):
+        s = _solver(TNK(), dual_objective="pull")
+        s.objective_solver.pull = 0.1
+        s.min_problem.set_objective_multipliers([([1.0, 0.0], []), ([2.0, 0.0], [])])
+        e = Evaluation(fitness=[0.3, 0.5], constraints_inequality=[0.4, -1.0])
+        assert s._pull_offsets(0, [e]) == [pytest.approx(0.1 * (0.5 + 0.8))]
+        assert s._pull_offsets(1, [e]) == [pytest.approx(0.1 * (0.3 + 0.4))]
+
+    def test_reference_includes_offsets(self):
+        s = _solver(TNK(), dual_objective="pull")
+        s.objective_solver.pull = 0.1
+        _run(s, 3)
+        m = 0
+        reference = s._reference_evaluations(m)
+        offsets = s._pull_offsets(m, reference)
+        s.dual_problems[m].set_reference(reference, offsets)
+        raw = np.array([e.fitness[m] for e in reference])
+        assert np.allclose(s.dual_problems[m]._f, raw + np.array(offsets))
+
+    def test_zero_pull_matches_raw(self):
+        a = _run(_solver(TNK()), 15).get_result()
+        b = _run(_solver(TNK(), dual_objective="pull"), 15).get_result()
+        assert [x for x, _ in a] == [x for x, _ in b]
+
+    def test_runs_with_pull_and_quantum(self):
+        problem = DTNK(tau_t=5, n_t=10)
+        s = CoevolutionaryLagrangianSolver(
+            name="t", problem=problem,
+            objective_solver_class=MGPSO, multiplier_solver_class=PSO,
+            objective_solver_params={"swarm_size": 20, "w": 0.72, "c1": 1.49,
+                                     "c2": 1.49, "c3": 1.49, "pull": 0.1,
+                                     "quantum_share": 0.5,
+                                     "sentry_mode": "archive"},
+            multiplier_solver_params={"swarm_size": 10, "w": 0.4, "c1": 1.2,
+                                      "c2": 1.2},
+            multiplier_max=1000.0, archive_strategy="strict",
+            multiplier_immigrants=0.3, multiplier_steps=5,
+            dual_objective="pull")
+        for _ in range(30):
+            problem.begin_iteration()
+            s.step()
+        assert s.objective_solver.pull == 0.1
+        assert len(s.objective_multipliers) == 2

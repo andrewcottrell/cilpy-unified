@@ -49,6 +49,14 @@ def _is_feasible(evaluation: Evaluation, tolerance: float = 1e-6) -> bool:
     return True
 
 
+def _diversity(positions) -> float:
+    """Mean Euclidean distance of the positions from their centroid."""
+    X = np.asarray(positions, dtype=float)
+    if len(X) < 2:
+        return 0.0
+    return float(np.linalg.norm(X - X.mean(axis=0), axis=1).mean())
+
+
 class _Archive:
     """Bounded archive of mutually non-dominated (position, Evaluation) pairs.
 
@@ -353,11 +361,15 @@ class _Subswarm:
         pull: float = 0.0,
         n_quantum: int = 0,
         quantum_radius: float = 0.0,
+        quantum_mode: str = "fixed",
+        quantum_centre: str = "archive",
     ):
         self.objective_idx = objective_idx
         self.pull = pull
         self.n_quantum = n_quantum
         self.quantum_radius = quantum_radius
+        self.quantum_mode = quantum_mode
+        self.quantum_centre = quantum_centre
         self.particles = [_Particle(lower, upper) for _ in range(n_particles)]
         self.evaluations: List[Evaluation] = []
 
@@ -418,15 +430,32 @@ class _Subswarm:
     ) -> None:
         """Updates velocity and position of every particle.
 
-        The first `n_quantum` particles are quantum particles: each is
-        placed at random in a cloud around an archive guide (the
-        neighbourhood best when the archive is empty) and its velocity is
-        set to zero. The offset is a random direction scaled per dimension
-        by U(0, 1) * quantum_radius * (upper - lower) / 2.
+        The first `n_quantum` particles are quantum particles, placed at
+        random in a cloud around a centre with velocity set to zero.
+
+        quantum_mode "fixed": the centre is an archive guide (the
+        neighbourhood best when the archive is empty); the offset is a
+        random direction scaled per dimension by
+        U(0, 1) * quantum_radius * (upper - lower) / 2.
+
+        quantum_mode "adaptive" (self-adaptive QPSO): each coordinate is
+        sampled from N(centre, r^2). With quantum_centre "subswarm" the
+        centre is the neighbourhood best and r is the larger diversity of
+        the sub-swarm's neutral and quantum particles; with "archive" the
+        centre is an archive guide and r is the archive's diversity (the
+        sub-swarm's when the archive has fewer than two members); with
+        "both" each quantum particle picks one of the two at random.
+        Diversity is the mean distance from the centroid.
         """
+        radii = None
+        if self.n_quantum and self.quantum_mode == "adaptive":
+            radii = self._adaptive_radii(archive)
         for i, particle in enumerate(self.particles):
             if i < self.n_quantum:
-                self._place_quantum(particle, archive, tournament_size)
+                if radii is None:
+                    self._place_quantum(particle, archive, tournament_size)
+                else:
+                    self._place_adaptive(particle, archive, tournament_size, radii)
                 continue
             if fixed_params is None:
                 particle.sample_stable_params()
@@ -450,6 +479,36 @@ class _Subswarm:
         distance = np.random.uniform(0.0, 1.0) * self.quantum_radius
         particle.x = np.clip(
             centre + direction * distance * half_range,
+            particle.lower, particle.upper,
+        )
+        particle.v = np.zeros(particle.nx)
+
+    def _adaptive_radii(self, archive: _Archive) -> Tuple[float, float]:
+        """(sub-swarm radius, archive radius) of the self-adaptive cloud."""
+        positions = [p.x for p in self.particles]
+        swarm = max(_diversity(positions[self.n_quantum:]),
+                    _diversity(positions[:self.n_quantum]))
+        if len(archive) >= 2:
+            return swarm, _diversity(archive.positions)
+        return swarm, swarm
+
+    def _place_adaptive(
+        self, particle: _Particle, archive: _Archive, tournament_size: int,
+        radii: Tuple[float, float],
+    ) -> None:
+        """Places a quantum particle by the self-adaptive rule."""
+        centre_kind = self.quantum_centre
+        if centre_kind == "both":
+            centre_kind = "subswarm" if np.random.uniform() < 0.5 else "archive"
+        centre = None
+        if centre_kind == "archive":
+            centre = archive.tournament_select(tournament_size)
+        if centre is None:
+            centre, radius = self.y_hat, radii[0]
+        else:
+            radius = radii[1]
+        particle.x = np.clip(
+            np.random.normal(centre, radius, size=particle.nx),
             particle.lower, particle.upper,
         )
         particle.v = np.zeros(particle.nx)
@@ -503,6 +562,14 @@ class MGPSO(Solver[List[float], List[float]]):
         pull: float = 0.0,
         quantum_share: float = 0.0,
         quantum_radius: float = 0.2,
+        quantum_mode: str = "fixed",
+        quantum_centre: str = "archive",
+        archive_local_search: int = 0,
+        local_search_rounds: int = 4,
+        local_search_step: float = 0.1,
+        local_search_successors: int = 8,
+        reset_pbest_on_change: bool = False,
+        resample_lambda_on_change: bool = False,
         **kwargs,
     ):
         """Initializes the MGPSO solver.
@@ -544,8 +611,26 @@ class MGPSO(Solver[List[float], List[float]]):
                 particles, placed every iteration in a cloud around an
                 archive guide instead of moving by the velocity update.
                 Defaults to 0.
-            quantum_radius: Cloud radius as a fraction of half the range of
-                each dimension. Defaults to 0.2.
+            quantum_radius: Cloud radius of the "fixed" mode as a fraction of
+                half the range of each dimension. Defaults to 0.2.
+            quantum_mode: "fixed" (default) or "adaptive" (self-adaptive
+                cloud radius); see `_Subswarm.update_particles`.
+            quantum_centre: Cloud centre of the "adaptive" mode: "archive"
+                (default), "subswarm" or "both".
+            archive_local_search: Archive members improved by local search
+                after each detected change, chosen by tournament; 0 (default)
+                turns the local search off. See `_archive_local_search`.
+            local_search_rounds: Rounds of the local search. Defaults to 4.
+            local_search_step: Step of the first round as a fraction of the
+                range of each dimension; halved every round. Defaults to 0.1.
+            local_search_successors: Successors per member per round.
+                Defaults to 8.
+            reset_pbest_on_change: If True, every personal best is reset to
+                the particle's current position after a detected change;
+                otherwise the stored personal bests are re-evaluated.
+            resample_lambda_on_change: If True, every particle's archive
+                balance coefficient is sampled again from U(0, 1) after a
+                detected change.
             **kwargs: Additional keyword arguments (unused).
         """
         super().__init__(problem, name, constraint_handler=constraint_handler)
@@ -563,9 +648,28 @@ class MGPSO(Solver[List[float], List[float]]):
             raise ValueError(
                 f"quantum_radius must be >= 0, got {quantum_radius}."
             )
+        if quantum_mode not in ("fixed", "adaptive"):
+            raise ValueError(
+                f"quantum_mode must be 'fixed' or 'adaptive', got '{quantum_mode}'."
+            )
+        if quantum_centre not in ("archive", "subswarm", "both"):
+            raise ValueError(
+                f"quantum_centre must be 'archive', 'subswarm' or 'both', "
+                f"got '{quantum_centre}'."
+            )
+        if archive_local_search < 0 or local_search_rounds < 0 or local_search_successors < 0:
+            raise ValueError("local search settings must be >= 0.")
         self.pull = float(pull)
         self.quantum_share = float(quantum_share)
         self.quantum_radius = float(quantum_radius)
+        self.quantum_mode = quantum_mode
+        self.quantum_centre = quantum_centre
+        self.archive_local_search = int(archive_local_search)
+        self.local_search_rounds = int(local_search_rounds)
+        self.local_search_step = float(local_search_step)
+        self.local_search_successors = int(local_search_successors)
+        self.reset_pbest_on_change = bool(reset_pbest_on_change)
+        self.resample_lambda_on_change = bool(resample_lambda_on_change)
         n_quantum = int(round(self.quantum_share * swarm_size))
 
         if refresh_mode not in ("clean", "clear"):
@@ -614,6 +718,8 @@ class MGPSO(Solver[List[float], List[float]]):
                 self.swarm_size, lower, upper, objective_idx=m,
                 pull=self.pull, n_quantum=n_quantum,
                 quantum_radius=self.quantum_radius,
+                quantum_mode=self.quantum_mode,
+                quantum_centre=self.quantum_centre,
             )
             for m in range(self.n_objectives)
         ]
@@ -721,7 +827,7 @@ class MGPSO(Solver[List[float], List[float]]):
     def respond_to_change(self) -> None:
         """Re-evaluates the archive and personal bests. Called by a wrapping
         solver."""
-        self._respond_to_change()
+        self._respond_to_change(environment_change=True)
 
     def check_environment(self) -> None:
         """Detects an environment change and responds to it, at most once per
@@ -735,7 +841,7 @@ class MGPSO(Solver[List[float], List[float]]):
             clear_cache = getattr(self.problem, "clear_cache", None)
             if clear_cache is not None:
                 clear_cache()
-            self._respond_to_change()
+            self._respond_to_change(environment_change=True)
 
     def rescore(self) -> None:
         """Re-scores the archive, personal bests and sentry in place, without
@@ -747,18 +853,34 @@ class MGPSO(Solver[List[float], List[float]]):
         self._sentry_eval = evaluate(list(self._sentry_x))
 
     def _respond_to_change(
-        self, refresh_mode: Optional[str] = None, evaluate=None
+        self, refresh_mode: Optional[str] = None, evaluate=None,
+        environment_change: bool = False,
     ) -> None:
         """Refreshes the archive, re-evaluates every personal best, and
-        recomputes each sub-swarm's neighbourhood best."""
+        recomputes each sub-swarm's neighbourhood best.
+
+        After an environment change (not a re-score), and when switched on:
+        the personal bests are reset to the current positions, the archive
+        balance coefficients are sampled again, and the archive local search
+        runs after the refresh.
+        """
         evaluate = evaluate or self.problem.evaluate
         self._refresh_archive(refresh_mode, evaluate)
+        reset = environment_change and self.reset_pbest_on_change
+        if environment_change and self.resample_lambda_on_change:
+            for swarm in self._swarms:
+                for particle in swarm.particles:
+                    particle.lam = np.random.uniform(0.0, 1.0)
+        if environment_change and self.archive_local_search:
+            self._archive_local_search()
 
         for swarm in self._swarms:
             swarm.y_hat_eval = None
             for particle in swarm.particles:
                 if particle.y_eval is None:
                     continue
+                if reset:
+                    particle.y = particle.x.copy()
                 full_eval = evaluate(list(particle.y))
                 particle.y_eval = swarm._scalar_eval(full_eval)
                 if swarm.y_hat_eval is None or self.comparator.is_better(
@@ -766,6 +888,33 @@ class MGPSO(Solver[List[float], List[float]]):
                 ):
                     swarm.y_hat = particle.y.copy()
                     swarm.y_hat_eval = particle.y_eval
+
+    def _archive_local_search(self) -> None:
+        """Hill climbing on the archive with a decreasing step (Jocko,
+        Ombuki-Berman and Engelbrecht, 2022, strategy hd).
+
+        Each round, `archive_local_search` members are chosen by tournament.
+        Each gets `local_search_successors` successors x + s * d, where d
+        has random signs in {-1, +1} per dimension and
+        s = step * (upper - lower); positions are clipped to the bounds.
+        Successors are evaluated and offered to the archive. The step starts
+        at `local_search_step` and is halved after every round.
+        """
+        lower, upper = self._swarms[0].particles[0].lower, self._swarms[0].particles[0].upper
+        step = self.local_search_step
+        for _ in range(self.local_search_rounds):
+            if len(self._archive) == 0:
+                return
+            members = [
+                self._archive.tournament_select(self.tournament_size)
+                for _ in range(self.archive_local_search)
+            ]
+            for x in members:
+                for _ in range(self.local_search_successors):
+                    signs = np.random.choice((-1.0, 1.0), size=x.shape)
+                    successor = np.clip(x + step * (upper - lower) * signs, lower, upper)
+                    self._archive.insert(successor, self.problem.evaluate(list(successor)))
+            step /= 2.0
 
     def step(self) -> None:
         """Performs one iteration: checks for an environment change, moves

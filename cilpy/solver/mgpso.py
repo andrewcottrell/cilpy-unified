@@ -626,10 +626,11 @@ class MGPSO(Solver[List[float], List[float]]):
                 range of each dimension; halved every round. Defaults to 0.1.
             local_search_successors: Successors per member per round.
                 Defaults to 8.
-            local_search_period: If > 0, the archive local search also runs
+            local_search_period: If > 0, the archive local search also starts
                 every `local_search_period` iterations after the last
-                detected change (or the start of the run). Needs
-                `archive_local_search` > 0. Defaults to 0 (off).
+                detected change (or the start of the run), one round per
+                iteration. Needs `archive_local_search` > 0. Defaults to 0
+                (off).
             reset_pbest_on_change: If True, every personal best is reset to
                 the particle's current position after a detected change;
                 otherwise the stored personal bests are re-evaluated.
@@ -678,6 +679,7 @@ class MGPSO(Solver[List[float], List[float]]):
         self.local_search_successors = int(local_search_successors)
         self.local_search_period = int(local_search_period)
         self._iterations_since_change = 0
+        self._periodic_round: Optional[int] = None
         self.reset_pbest_on_change = bool(reset_pbest_on_change)
         self.resample_lambda_on_change = bool(resample_lambda_on_change)
         n_quantum = int(round(self.quantum_share * swarm_size))
@@ -878,6 +880,7 @@ class MGPSO(Solver[List[float], List[float]]):
         self._refresh_archive(refresh_mode, evaluate)
         if environment_change:
             self._iterations_since_change = 0
+            self._periodic_round = None
         reset = environment_change and self.reset_pbest_on_change
         if environment_change and self.resample_lambda_on_change:
             for swarm in self._swarms:
@@ -912,31 +915,44 @@ class MGPSO(Solver[List[float], List[float]]):
         Successors are evaluated and offered to the archive. The step starts
         at `local_search_step` and is halved after every round.
         """
-        lower, upper = self._swarms[0].particles[0].lower, self._swarms[0].particles[0].upper
         step = self.local_search_step
         for _ in range(self.local_search_rounds):
-            if len(self._archive) == 0:
+            if not self._local_search_round(step):
                 return
-            members = [
-                self._archive.tournament_select(self.tournament_size)
-                for _ in range(self.archive_local_search)
-            ]
-            for x in members:
-                for _ in range(self.local_search_successors):
-                    signs = np.random.choice((-1.0, 1.0), size=x.shape)
-                    successor = np.clip(x + step * (upper - lower) * signs, lower, upper)
-                    self._archive.insert(successor, self.problem.evaluate(list(successor)))
             step /= 2.0
 
+    def _local_search_round(self, step: float) -> bool:
+        """Runs one round of the archive local search with the given step.
+        Returns False, doing nothing, when the archive is empty."""
+        if len(self._archive) == 0:
+            return False
+        lower, upper = self._swarms[0].particles[0].lower, self._swarms[0].particles[0].upper
+        members = [
+            self._archive.tournament_select(self.tournament_size)
+            for _ in range(self.archive_local_search)
+        ]
+        for x in members:
+            for _ in range(self.local_search_successors):
+                signs = np.random.choice((-1.0, 1.0), size=x.shape)
+                successor = np.clip(x + step * (upper - lower) * signs, lower, upper)
+                self._archive.insert(successor, self.problem.evaluate(list(successor)))
+        return True
+
     def step(self) -> None:
-        """Performs one iteration: checks for an environment change, runs the
-        periodic archive local search when it is due, moves every particle,
-        then evaluates each sub-swarm, updates the bests and offers the new
-        positions to the archive."""
+        """Performs one iteration: checks for an environment change, runs one
+        round of the periodic archive local search when one is due, moves
+        every particle, then evaluates each sub-swarm, updates the bests and
+        offers the new positions to the archive."""
         self.check_environment()
-        if (self.local_search_period and self._iterations_since_change > 0
+        if (self.local_search_period and self.local_search_rounds
+                and self._iterations_since_change > 0
                 and self._iterations_since_change % self.local_search_period == 0):
-            self._archive_local_search()
+            self._periodic_round = 0
+        if self._periodic_round is not None:
+            self._local_search_round(self.local_search_step / 2.0 ** self._periodic_round)
+            self._periodic_round += 1
+            if self._periodic_round == self.local_search_rounds:
+                self._periodic_round = None
 
         for swarm in self._swarms:
             swarm.update_particles(

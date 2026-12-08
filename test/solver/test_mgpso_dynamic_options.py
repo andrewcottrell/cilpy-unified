@@ -167,8 +167,9 @@ class TestAdaptiveQuantum:
 class TestLocalSearchPeriod:
     def _record(self, s):
         calls = []
-        original = s._archive_local_search
-        s._archive_local_search = lambda: (calls.append(s._iterations_since_change), original())
+        original = s._local_search_round
+        s._local_search_round = lambda step: (
+            calls.append((s._iterations_since_change, step)), original(step))[1]
         return calls
 
     def test_needs_archive_local_search(self):
@@ -181,12 +182,13 @@ class TestLocalSearchPeriod:
         _run(s, 20)
         assert calls == []
 
-    def test_runs_every_period(self):
-        s = _solver(TNK(), archive_local_search=2, local_search_rounds=1,
-                    local_search_period=4)
+    def test_one_round_per_iteration(self):
+        s = _solver(TNK(), archive_local_search=2, local_search_rounds=3,
+                    local_search_step=0.1, local_search_period=4)
         calls = self._record(s)
         _run(s, 13)
-        assert calls == [4, 8, 12]
+        assert calls == [(4, 0.1), (5, 0.05), (6, 0.025),
+                         (8, 0.1), (9, 0.05), (10, 0.025), (12, 0.1)]
 
     def test_evaluation_count(self):
         counted = CountingProblem(TNK())
@@ -196,18 +198,22 @@ class TestLocalSearchPeriod:
         before = counted.evaluations
         _run(s, 1)
         plain = counted.evaluations - before
+        for _ in range(2):
+            before = counted.evaluations
+            _run(s, 1)
+            assert counted.evaluations - before == 3 * 4 + plain
         before = counted.evaluations
         _run(s, 1)
-        assert counted.evaluations - before == 2 * 3 * 4 + plain
+        assert counted.evaluations - before == plain
 
-    def test_change_restarts_count(self):
-        s = _solver(TNK(), archive_local_search=2, local_search_rounds=1,
-                    local_search_period=4)
+    def test_change_restarts_count_and_stops_rounds(self):
+        s = _solver(TNK(), archive_local_search=2, local_search_rounds=3,
+                    local_search_step=0.1, local_search_period=4)
         calls = self._record(s)
-        _run(s, 3)
+        _run(s, 5)
         s.respond_to_change()
         _run(s, 5)
-        assert calls == [0, 4]
+        assert calls == [(4, 0.1), (0, 0.1), (0, 0.05), (0, 0.025), (4, 0.1)]
 
     def test_rescore_keeps_count(self):
         s = _solver(TNK(), archive_local_search=2, local_search_rounds=1,
@@ -216,4 +222,4 @@ class TestLocalSearchPeriod:
         _run(s, 3)
         s.rescore()
         _run(s, 2)
-        assert calls == [4]
+        assert calls == [(4, 0.1)]

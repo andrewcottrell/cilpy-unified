@@ -568,6 +568,7 @@ class MGPSO(Solver[List[float], List[float]]):
         local_search_rounds: int = 4,
         local_search_step: float = 0.1,
         local_search_successors: int = 8,
+        local_search_period: int = 0,
         reset_pbest_on_change: bool = False,
         resample_lambda_on_change: bool = False,
         **kwargs,
@@ -625,6 +626,10 @@ class MGPSO(Solver[List[float], List[float]]):
                 range of each dimension; halved every round. Defaults to 0.1.
             local_search_successors: Successors per member per round.
                 Defaults to 8.
+            local_search_period: If > 0, the archive local search also runs
+                every `local_search_period` iterations after the last
+                detected change (or the start of the run). Needs
+                `archive_local_search` > 0. Defaults to 0 (off).
             reset_pbest_on_change: If True, every personal best is reset to
                 the particle's current position after a detected change;
                 otherwise the stored personal bests are re-evaluated.
@@ -657,8 +662,11 @@ class MGPSO(Solver[List[float], List[float]]):
                 f"quantum_centre must be 'archive', 'subswarm' or 'both', "
                 f"got '{quantum_centre}'."
             )
-        if archive_local_search < 0 or local_search_rounds < 0 or local_search_successors < 0:
+        if (archive_local_search < 0 or local_search_rounds < 0
+                or local_search_successors < 0 or local_search_period < 0):
             raise ValueError("local search settings must be >= 0.")
+        if local_search_period and not archive_local_search:
+            raise ValueError("local_search_period needs archive_local_search > 0.")
         self.pull = float(pull)
         self.quantum_share = float(quantum_share)
         self.quantum_radius = float(quantum_radius)
@@ -668,6 +676,8 @@ class MGPSO(Solver[List[float], List[float]]):
         self.local_search_rounds = int(local_search_rounds)
         self.local_search_step = float(local_search_step)
         self.local_search_successors = int(local_search_successors)
+        self.local_search_period = int(local_search_period)
+        self._iterations_since_change = 0
         self.reset_pbest_on_change = bool(reset_pbest_on_change)
         self.resample_lambda_on_change = bool(resample_lambda_on_change)
         n_quantum = int(round(self.quantum_share * swarm_size))
@@ -866,6 +876,8 @@ class MGPSO(Solver[List[float], List[float]]):
         """
         evaluate = evaluate or self.problem.evaluate
         self._refresh_archive(refresh_mode, evaluate)
+        if environment_change:
+            self._iterations_since_change = 0
         reset = environment_change and self.reset_pbest_on_change
         if environment_change and self.resample_lambda_on_change:
             for swarm in self._swarms:
@@ -917,10 +929,14 @@ class MGPSO(Solver[List[float], List[float]]):
             step /= 2.0
 
     def step(self) -> None:
-        """Performs one iteration: checks for an environment change, moves
-        every particle, then evaluates each sub-swarm, updates the bests and
-        offers the new positions to the archive."""
+        """Performs one iteration: checks for an environment change, runs the
+        periodic archive local search when it is due, moves every particle,
+        then evaluates each sub-swarm, updates the bests and offers the new
+        positions to the archive."""
         self.check_environment()
+        if (self.local_search_period and self._iterations_since_change > 0
+                and self._iterations_since_change % self.local_search_period == 0):
+            self._archive_local_search()
 
         for swarm in self._swarms:
             swarm.update_particles(
@@ -931,6 +947,7 @@ class MGPSO(Solver[List[float], List[float]]):
             swarm.evaluate(self.problem)
             swarm.update_bests(self.comparator)
             swarm.update_archive(self._archive)
+        self._iterations_since_change += 1
         self._environment_checked = False
 
     def get_result(self) -> List[Tuple[List[float], Evaluation[List[float]]]]:

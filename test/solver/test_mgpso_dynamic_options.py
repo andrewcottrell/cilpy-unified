@@ -31,6 +31,7 @@ def _run(solver, steps):
 @pytest.mark.parametrize("key, value", [
     ("quantum_mode", "other"), ("quantum_centre", "other"),
     ("archive_local_search", -1), ("local_search_rounds", -1),
+    ("local_search_period", -1),
 ])
 def test_invalid_values_raise(key, value):
     with pytest.raises(ValueError):
@@ -40,7 +41,8 @@ def test_invalid_values_raise(key, value):
 def test_explicit_defaults_match_omitted():
     a = _run(_solver(TNK()), 30).get_result()
     b = _run(_solver(TNK(), quantum_mode="fixed", quantum_centre="archive",
-                     archive_local_search=0, reset_pbest_on_change=False,
+                     archive_local_search=0, local_search_period=0,
+                     reset_pbest_on_change=False,
                      resample_lambda_on_change=False), 30).get_result()
     assert [x for x, _ in a] == [x for x, _ in b]
 
@@ -160,3 +162,58 @@ class TestAdaptiveQuantum:
             s.step()
         assert s.n_changes_detected > 0
         assert all(sw.n_quantum == 2 for sw in s._swarms)
+
+
+class TestLocalSearchPeriod:
+    def _record(self, s):
+        calls = []
+        original = s._archive_local_search
+        s._archive_local_search = lambda: (calls.append(s._iterations_since_change), original())
+        return calls
+
+    def test_needs_archive_local_search(self):
+        with pytest.raises(ValueError):
+            MGPSO(problem=SCH1(), name="t", **PARAMS, local_search_period=5)
+
+    def test_off_by_default(self):
+        s = _solver(TNK(), archive_local_search=2)
+        calls = self._record(s)
+        _run(s, 20)
+        assert calls == []
+
+    def test_runs_every_period(self):
+        s = _solver(TNK(), archive_local_search=2, local_search_rounds=1,
+                    local_search_period=4)
+        calls = self._record(s)
+        _run(s, 13)
+        assert calls == [4, 8, 12]
+
+    def test_evaluation_count(self):
+        counted = CountingProblem(TNK())
+        s = _solver(counted, archive_local_search=3, local_search_rounds=2,
+                    local_search_successors=4, local_search_period=3)
+        _run(s, 2)
+        before = counted.evaluations
+        _run(s, 1)
+        plain = counted.evaluations - before
+        before = counted.evaluations
+        _run(s, 1)
+        assert counted.evaluations - before == 2 * 3 * 4 + plain
+
+    def test_change_restarts_count(self):
+        s = _solver(TNK(), archive_local_search=2, local_search_rounds=1,
+                    local_search_period=4)
+        calls = self._record(s)
+        _run(s, 3)
+        s.respond_to_change()
+        _run(s, 5)
+        assert calls == [0, 4]
+
+    def test_rescore_keeps_count(self):
+        s = _solver(TNK(), archive_local_search=2, local_search_rounds=1,
+                    local_search_period=4)
+        calls = self._record(s)
+        _run(s, 3)
+        s.rescore()
+        _run(s, 2)
+        assert calls == [4]

@@ -10,10 +10,11 @@ change frequency and n_t the change severity.
 - DTNK5: dynamic objectives, static constraints (DOSC).
 - DTNK6, DTNK4: dynamic objectives and constraints (DODC).
 
-The DTNK problems take a `dimension` (default 2). Variables x3..xn scale
-the first two by g = 1 + sum_{i>=3} (xi - pi/2)^2, and the 2-D problem is
-evaluated at (g x1, g x2). The Pareto set has xi = pi/2 for i >= 3, so the
-front is that of the 2-D problem.
+The DTNK problems take a `dimension` (default 2). Variables x3..xn give
+g = 1 + sum_{i>=3} (xi - pi/2)^2. The 2-D problem is evaluated at
+(g x1, g x2) and g - 1 is added to both of its objectives. A solution with
+g > 1 is dominated by the solution with g = 1 at the same position, so the
+Pareto set has xi = pi/2 for i >= 3 and the front is that of the 2-D problem.
 
 true_pareto_front() returns the front of the current environment.
 """
@@ -151,12 +152,12 @@ def _dtnk_bounds(dimension: int):
     return ([0.0] * dimension, [math.pi] * dimension)
 
 
-def _dtnk_position(solution) -> Tuple[float, float]:
-    """(g x1, g x2) with g = 1 + sum_{i>=3} (xi - pi/2)^2."""
+def _dtnk_position(solution) -> Tuple[float, float, float]:
+    """(g x1, g x2, g - 1) with g = 1 + sum_{i>=3} (xi - pi/2)^2."""
     g = 1.0
     for x in solution[2:]:
         g += (x - math.pi / 2) ** 2
-    return solution[0] * g, solution[1] * g
+    return solution[0] * g, solution[1] * g, g - 1.0
 
 
 class _SampledDynamicFrontMixin:
@@ -220,12 +221,12 @@ class DTNK(_SampledDynamicFrontMixin, _DynamicMOBase):
         return 1.0 + 0.2 * math.sin(0.5 * math.pi * self.t)
 
     def evaluate(self, solution: List[float]) -> Evaluation[List[float]]:
-        x1, x2 = _dtnk_position(solution)
+        x1, x2, d = _dtnk_position(solution)
         angle = math.atan2(x1, x2)
         g1 = -(x1**2 + x2**2 - self._r() - 0.1 * math.cos(16.0 * angle))
         g2 = (x1 - 0.5) ** 2 + (x2 - 0.5) ** 2 - 0.5
         return Evaluation(
-            fitness=[x1, x2], constraints_inequality=[g1, g2]
+            fitness=[x1 + d, x2 + d], constraints_inequality=[g1, g2]
         )
 
     def _batch_evaluate(self, X1, X2):
@@ -270,12 +271,14 @@ class DTNK5(_SampledDynamicFrontMixin, _DynamicMOBase):
         return (math.pi / 8) * math.sin(0.5 * math.pi * self.t)
 
     def evaluate(self, solution: List[float]) -> Evaluation[List[float]]:
-        x1, x2 = _dtnk_position(solution)
+        x1, x2, d = _dtnk_position(solution)
         f1, f2 = _rotate(x1, x2, self._alpha())
         angle = math.atan2(x1, x2)
         g1 = -(x1**2 + x2**2 - 1.0 - 0.1 * math.cos(16.0 * angle))
         g2 = (x1 - 0.5) ** 2 + (x2 - 0.5) ** 2 - 0.5
-        return Evaluation(fitness=[f1, f2], constraints_inequality=[g1, g2])
+        return Evaluation(
+            fitness=[f1 + d, f2 + d], constraints_inequality=[g1, g2]
+        )
 
     def _batch_evaluate(self, X1, X2):
         F = np.column_stack(_rotate(X1, X2, self._alpha()))
@@ -319,12 +322,14 @@ class DTNK6(_SampledDynamicFrontMixin, _DynamicMOBase):
         return (math.pi / 8) * math.cos(0.5 * math.pi * self.t)
 
     def evaluate(self, solution: List[float]) -> Evaluation[List[float]]:
-        x1, x2 = _dtnk_position(solution)
+        x1, x2, d = _dtnk_position(solution)
         f1, f2 = _rotate(x1, x2, self._alpha())
         angle = math.atan2(x1, x2)
         g1 = -(x1**2 + x2**2 - self._r() - 0.1 * math.cos(16.0 * angle))
         g2 = (x1 - 0.5) ** 2 + (x2 - 0.5) ** 2 - 0.5
-        return Evaluation(fitness=[f1, f2], constraints_inequality=[g1, g2])
+        return Evaluation(
+            fitness=[f1 + d, f2 + d], constraints_inequality=[g1, g2]
+        )
 
     def _batch_evaluate(self, X1, X2):
         F = np.column_stack(_rotate(X1, X2, self._alpha()))
@@ -393,7 +398,7 @@ class DTNK4(_DynamicMOBase):
         return (math.pi / 8) * math.sin(self._phase())
 
     def evaluate(self, solution: List[float]) -> Evaluation[List[float]]:
-        x1, x2 = _dtnk_position(solution)
+        x1, x2, d = _dtnk_position(solution)
         s = self._SCALE
         cx, cy = self._centre()
         phi = self._scallop_phase()
@@ -413,7 +418,7 @@ class DTNK4(_DynamicMOBase):
         f2 = -x1 * math.sin(alpha) + x2 * math.cos(alpha)
 
         return Evaluation(
-            fitness=[f1, f2], constraints_inequality=[g1, g2]
+            fitness=[f1 + d, f2 + d], constraints_inequality=[g1, g2]
         )
 
     def _batch_evaluate(self, X1, X2):

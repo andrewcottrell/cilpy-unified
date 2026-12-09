@@ -9,7 +9,7 @@ iteration under the stability condition of the paper.
 """
 
 import copy
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 
@@ -630,7 +630,9 @@ class MGPSO(Solver[List[float], List[float]]):
                 every `local_search_period` iterations after the last
                 detected change (or the start of the run), one round per
                 iteration. Needs `archive_local_search` > 0. Defaults to 0
-                (off).
+                (off). If the attribute `local_search_budget` is set to a
+                callable returning the evaluations still available, a
+                periodic round that needs more is skipped.
             reset_pbest_on_change: If True, every personal best is reset to
                 the particle's current position after a detected change;
                 otherwise the stored personal bests are re-evaluated.
@@ -680,6 +682,7 @@ class MGPSO(Solver[List[float], List[float]]):
         self.local_search_period = int(local_search_period)
         self._iterations_since_change = 0
         self._periodic_round: Optional[int] = None
+        self.local_search_budget: Optional[Callable[[], int]] = None
         self.reset_pbest_on_change = bool(reset_pbest_on_change)
         self.resample_lambda_on_change = bool(resample_lambda_on_change)
         n_quantum = int(round(self.quantum_share * swarm_size))
@@ -949,7 +952,9 @@ class MGPSO(Solver[List[float], List[float]]):
                 and self._iterations_since_change % self.local_search_period == 0):
             self._periodic_round = 0
         if self._periodic_round is not None:
-            self._local_search_round(self.local_search_step / 2.0 ** self._periodic_round)
+            cost = self.archive_local_search * self.local_search_successors
+            if self.local_search_budget is None or cost <= self.local_search_budget():
+                self._local_search_round(self.local_search_step / 2.0 ** self._periodic_round)
             self._periodic_round += 1
             if self._periodic_round == self.local_search_rounds:
                 self._periodic_round = None

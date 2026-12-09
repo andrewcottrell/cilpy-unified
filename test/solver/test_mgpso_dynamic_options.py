@@ -215,6 +215,26 @@ class TestLocalSearchPeriod:
         _run(s, 5)
         assert calls == [(4, 0.1), (0, 0.1), (0, 0.05), (0, 0.025), (4, 0.1)]
 
+    def test_budget_skips_rounds_that_do_not_fit(self):
+        s = _solver(TNK(), archive_local_search=2, local_search_rounds=3,
+                    local_search_step=0.1, local_search_successors=4,
+                    local_search_period=4)
+        calls = self._record(s)
+        budgets = {4: 8, 5: 7, 6: 100}
+        s.local_search_budget = lambda: budgets.get(s._iterations_since_change, 0)
+        _run(s, 7)
+        assert calls == [(4, 0.1), (6, 0.025)]
+
+    def test_budget_none_matches_default(self):
+        runs = []
+        for budget in (None, lambda: 10 ** 9):
+            np.random.seed(7)
+            s = _solver(TNK(), archive_local_search=2, local_search_period=3)
+            s.local_search_budget = budget
+            _run(s, 12)
+            runs.append(sorted(tuple(x) for x, _ in s.get_result()))
+        assert runs[0] == runs[1]
+
     def test_rescore_keeps_count(self):
         s = _solver(TNK(), archive_local_search=2, local_search_rounds=1,
                     local_search_period=4)
